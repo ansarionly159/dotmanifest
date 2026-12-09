@@ -53,6 +53,18 @@
         <label for="end">To</label>
         <input type="date" id="end" value="2026-08-20">
       </div>
+            <div class="field">
+        <label for="stateFilter">State</label>
+        <input type="text" id="stateFilter" placeholder="CA or CA, TX" style="width:130px;">
+      </div>
+      <div class="field">
+        <label for="minUnits">Trucks min</label>
+        <input type="number" id="minUnits" min="0" placeholder="1" style="width:90px;">
+      </div>
+      <div class="field">
+        <label for="maxUnits">Trucks max</label>
+        <input type="number" id="maxUnits" min="0" placeholder="3" style="width:90px;">
+      </div>
       <button type="submit" class="search-btn">Search manifest</button>
     </div>
   </form>
