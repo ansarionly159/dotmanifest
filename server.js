@@ -75,7 +75,24 @@ function hashPassword(password, salt) {
   return crypto.scryptSync(password, salt, 64).toString('hex');
 }
 
-function filterCarriers({ date, start, end }) {
+function filterCarriers({ date, start, end, state, minUnits, maxUnits }) {
+  const all = loadCarriers();
+  let rows = all;
+  if (date) {
+    rows = rows.filter(c => c.registration_date === date);
+  } else if (start && end) {
+    rows = rows.filter(c => c.registration_date >= start && c.registration_date <= end);
+  }
+  if (state) {
+    const wanted = String(state).toUpperCase().split(/[\s,]+/).filter(Boolean);
+    rows = rows.filter(c => wanted.includes((c.state || '').toUpperCase()));
+  }
+  const min = parseInt(minUnits, 10);
+  const max = parseInt(maxUnits, 10);
+  if (!isNaN(min)) rows = rows.filter(c => Number(c.equipment_count) >= min);
+  if (!isNaN(max)) rows = rows.filter(c => Number(c.equipment_count) <= max);
+  return rows.sort((a, b) => (a.registration_date < b.registration_date ? 1 : -1));
+}
   const all = loadCarriers();
   let rows = all;
   if (date) {
