@@ -118,6 +118,12 @@ function currentParams() {
   const mode = document.querySelector('input[name="mode"]:checked').value;
   const params = new URLSearchParams();
   if (authToken) params.set('token', authToken);
+    const stateVal = document.getElementById('stateFilter').value.trim();
+  const minVal = document.getElementById('minUnits').value.trim();
+  const maxVal = document.getElementById('maxUnits').value.trim();
+  if (stateVal) params.set('state', stateVal);
+  if (minVal) params.set('minUnits', minVal);
+  if (maxVal) params.set('maxUnits', maxVal);
   if (mode === 'single') {
     params.set('date', document.getElementById('date').value);
   } else {
@@ -126,7 +132,6 @@ function currentParams() {
   }
   return params;
 }
-
 async function runSearch() {
   const params = currentParams();
   const res = await fetch(`/api/carriers?${params.toString()}`);
