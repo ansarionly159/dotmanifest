@@ -74,7 +74,6 @@ async function saveUsers(users) {
 function hashPassword(password, salt) {
   return crypto.scryptSync(password, salt, 64).toString('hex');
 }
-
 function filterCarriers({ date, start, end, state, minUnits, maxUnits }) {
   const all = loadCarriers();
   let rows = all;
