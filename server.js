@@ -1,7 +1,6 @@
 // Dotmanifest backend — plain Node.js, no external packages.
-// Handles: carrier search/export (free vs paid tiers), and email+password
-// accounts. User accounts are stored in JSONBin.io (free cloud storage) so
-// they survive Render restarts, instead of a local file.
+// Carrier search/export (free vs paid tiers), email+password accounts stored
+// in JSONBin.io, auto-expiring trial/monthly/yearly plans, and carrier lookup.
 
 const http = require('http');
 const fs = require('fs');
@@ -17,10 +16,15 @@ const FREE_LIMIT = 5;
 const JSONBIN_ID = process.env.JSONBIN_ID;
 const JSONBIN_KEY = process.env.JSONBIN_KEY;
 
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
 function loadCarriers() {
   return JSON.parse(fs.readFileSync(DATA_FILE, 'utf-8'));
 }
 
+// ---------- JSONBin (user accounts) ----------
 function jsonbinRequest(method, body) {
   return new Promise((resolve, reject) => {
     const data = body ? JSON.stringify(body) : null;
@@ -38,6 +42,7 @@ function jsonbinRequest(method, body) {
       let resData = '';
       res.on('data', chunk => (resData += chunk));
       res.on('end', () => {
+        if (res.statusCode >= 500) return reject(new Error('JSONBin server error ' + res.statusCode));
         try {
           resolve(JSON.parse(resData));
         } catch (e) {
@@ -45,34 +50,59 @@ function jsonbinRequest(method, body) {
         }
       });
     });
+    req.setTimeout(8000, () => req.destroy(new Error('JSONBin request timed out')));
     req.on('error', reject);
     if (data) req.write(data);
     req.end();
   });
 }
 
-async function loadUsers() {
+let usersCache = null; // last successfully loaded copy (used only for read-only checks)
+
+// Returns the users object, or null if JSONBin could not be reached.
+// Never returns an empty object on failure, so a failed read can never
+// cause a later save to wipe existing accounts.
+async function loadUsers(allowCache = false) {
   if (!JSONBIN_ID || !JSONBIN_KEY) return {};
-  try {
-    const result = await jsonbinRequest('GET');
-    return result.record || {};
-  } catch (e) {
-    console.error('loadUsers failed:', e.message);
-    return {};
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const result = await jsonbinRequest('GET');
+      if (result && result.record) {
+        usersCache = JSON.parse(JSON.stringify(result.record));
+        return result.record;
+      }
+      throw new Error('No record in response');
+    } catch (e) {
+      console.error(`loadUsers attempt ${attempt} failed:`, e.message);
+      if (attempt < 3) await sleep(400 * attempt);
+    }
   }
+  return allowCache && usersCache ? JSON.parse(JSON.stringify(usersCache)) : null;
 }
 
 async function saveUsers(users) {
-  if (!JSONBIN_ID || !JSONBIN_KEY) return;
-  try {
-    await jsonbinRequest('PUT', users);
-  } catch (e) {
-    console.error('saveUsers failed:', e.message);
+  if (!JSONBIN_ID || !JSONBIN_KEY) return true;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const result = await jsonbinRequest('PUT', users);
+      if (result && result.record) {
+        usersCache = JSON.parse(JSON.stringify(users));
+        return true;
+      }
+      throw new Error('Save not confirmed');
+    } catch (e) {
+      console.error(`saveUsers attempt ${attempt} failed:`, e.message);
+      if (attempt < 3) await sleep(400 * attempt);
+    }
   }
+  return false;
 }
 
 function hashPassword(password, salt) {
   return crypto.scryptSync(password, salt, 64).toString('hex');
+}
+
+// ---------- Carrier list (daily new carriers) ----------
 function filterCarriers({ date, start, end, state, minUnits, maxUnits }) {
   const all = loadCarriers();
   let rows = all;
@@ -89,15 +119,6 @@ function filterCarriers({ date, start, end, state, minUnits, maxUnits }) {
   const max = parseInt(maxUnits, 10);
   if (!isNaN(min)) rows = rows.filter(c => Number(c.equipment_count) >= min);
   if (!isNaN(max)) rows = rows.filter(c => Number(c.equipment_count) <= max);
-  return rows.sort((a, b) => (a.registration_date < b.registration_date ? 1 : -1));
-}
-  const all = loadCarriers();
-  let rows = all;
-  if (date) {
-    rows = rows.filter(c => c.registration_date === date);
-  } else if (start && end) {
-    rows = rows.filter(c => c.registration_date >= start && c.registration_date <= end);
-  }
   return rows.sort((a, b) => (a.registration_date < b.registration_date ? 1 : -1));
 }
 
@@ -122,7 +143,7 @@ function applyTier(rows, tier) {
 }
 
 function toCSV(rows) {
-   const headers = ['company_name','phone','email','dot_number','mc_number','city','state','status','equipment_count','registration_date'];
+  const headers = ['company_name','phone','email','dot_number','mc_number','city','state','status','equipment_count','registration_date'];
   const lines = [headers.join(',')];
   for (const r of rows) {
     lines.push(headers.map(h => `"${String(r[h] ?? '').replace(/"/g, '""')}"`).join(','));
@@ -150,11 +171,13 @@ function readBody(req) {
   });
 }
 
-const PLAN_DAYS = { trial: 1, monthly: 30, yearly: 365 }; // lifetime = never expires
+// ---------- Plans: trial / monthly / yearly auto-expire, lifetime never ----------
+const PLAN_DAYS = { trial: 1, monthly: 30, yearly: 365 };
 
 async function tierForToken(token) {
   if (!token) return 'free';
-  const users = await loadUsers();
+  const users = await loadUsers(true);
+  if (!users) return 'free';
   const key = Object.keys(users).find(k => users[k].token === token);
   if (!key) return 'free';
   const entry = users[key];
@@ -187,6 +210,109 @@ function serveStatic(req, res, pathname) {
   });
 }
 
+// ---------- Single carrier lookup (FMCSA Company Census) ----------
+const CARGO_MAP = {
+  genfreight: 'General Freight', household: 'Household Goods', metalsheet: 'Metal: Sheets/Coils/Rolls',
+  motoveh: 'Motor Vehicles', drivetow: 'Drive/Tow Away', logpole: 'Logs/Poles/Beams/Lumber',
+  bldgmat: 'Building Materials', mobilehome: 'Mobile Homes', machlrg: 'Machinery, Large Objects',
+  produce: 'Fresh Produce', liqgas: 'Liquids/Gases', intermodal: 'Intermodal Containers',
+  passengers: 'Passengers', oilfield: 'Oilfield Equipment', livestock: 'Livestock',
+  utility: 'Utility', farmsupp: 'Farm Supplies', coalcoke: 'Coal/Coke', meat: 'Meat',
+  garbage: 'Garbage/Refuse', usmail: 'US Mail', chem: 'Chemicals', drybulk: 'Dry Bulk',
+  coldfood: 'Refrigerated Food', beverages: 'Beverages', paperprod: 'Paper Products',
+  construct: 'Construction', waterwell: 'Water Well'
+};
+
+function queryFmcsa(clause) {
+  const lookupUrl = `https://data.transportation.gov/resource/az4n-8mr2.json?$where=${encodeURIComponent(clause)}&$limit=1`;
+  return new Promise((resolve, reject) => {
+    https.get(lookupUrl, r => {
+      let data = '';
+      r.on('data', c => (data += c));
+      r.on('end', () => {
+        try { resolve(JSON.parse(data)); } catch (e) { reject(e); }
+      });
+    }).on('error', reject);
+  });
+}
+
+async function handleLookup(query, res) {
+  const tier = await tierForToken(query.token);
+  if (tier !== 'paid') {
+    return send(res, 403, { error: 'Carrier lookup sirf Premium users ke liye hai.' });
+  }
+  const raw = (query.value || '').trim();
+  let type = query.type || 'auto';
+  if (!raw) return send(res, 400, { error: 'Pehle kuch likhein.' });
+
+  if (type === 'auto') {
+    if (raw.includes('@')) type = 'email';
+    else {
+      const digits = raw.replace(/\D/g, '');
+      type = digits.length >= 10 ? 'phone' : 'idnumber';
+    }
+  }
+
+  try {
+    let rows = [];
+    if (type === 'email') {
+      rows = await queryFmcsa(`upper(email_address) = upper('${raw.replace(/'/g, "")}')`);
+    } else if (type === 'phone') {
+      const digits = raw.replace(/\D/g, '');
+      rows = await queryFmcsa(`phone like '%${digits}%'`);
+    } else if (type === 'mc') {
+      const num = raw.replace(/\D/g, '');
+      rows = await queryFmcsa(`docket1prefix='MC' AND docket1='${num}'`);
+    } else if (type === 'dot') {
+      const num = parseInt(raw.replace(/\D/g, ''), 10);
+      rows = await queryFmcsa(`dot_number=${num}`);
+    } else if (type === 'idnumber') {
+      const digits = raw.replace(/\D/g, '');
+      const num = parseInt(digits, 10);
+      rows = await queryFmcsa(`dot_number=${num}`);
+      if (!Array.isArray(rows) || rows.length === 0) {
+        rows = await queryFmcsa(`docket1prefix='MC' AND docket1='${digits}'`);
+      }
+    }
+    if (!Array.isArray(rows)) {
+      return send(res, 500, { error: 'FMCSA ne error diya: ' + (rows.message || 'unknown') });
+    }
+    if (rows.length === 0) {
+      return send(res, 404, { error: 'Koi carrier nahi mila.' });
+    }
+    const r = rows[0];
+    const cargo = Object.keys(CARGO_MAP)
+      .filter(k => (r['crgo_' + k] || '').toUpperCase() === 'Y')
+      .map(k => CARGO_MAP[k]);
+    if ((r.crgo_cargoothr || '').toUpperCase() === 'Y' && r.crgo_cargoothr_desc) {
+      cargo.push(r.crgo_cargoothr_desc);
+    }
+    return send(res, 200, {
+      legal_name: r.legal_name || '',
+      dba_name: r.dba_name || '',
+      dot_number: r.dot_number || '',
+      mc_number: (r.docket1prefix || '') + (r.docket1 || ''),
+      status: (r.docket1_status_code || '').toUpperCase() === 'A' ? 'Active' : (r.docket1_status_code || 'Unknown'),
+      operation_class: r.classdef || '',
+      carrier_operation: r.carrier_operation || '',
+      business_org: r.business_org_desc || '—',
+      mcs150_date: r.mcs150_date || '',
+      add_date: r.add_date || '',
+      reported_mileage: r.mcs150_mileage ? `${r.mcs150_mileage} mi (${r.mcs150_mileage_year || ''})` : '',
+      cargo,
+      primary_officer: r.company_officer_1 || '',
+      phone: r.phone || '',
+      email: r.email_address || '',
+      physical_address: [r.phy_street, r.phy_city, r.phy_state, r.phy_zip].filter(Boolean).join(', '),
+      mailing_address: [r.carrier_mailing_street, r.carrier_mailing_city, r.carrier_mailing_state].filter(Boolean).join(', '),
+      power_units: r.power_units || ''
+    });
+  } catch (e) {
+    return send(res, 500, { error: 'FMCSA se data lene mein masla hua: ' + e.message });
+  }
+}
+
+// ---------- Routes ----------
 const server = http.createServer(async (req, res) => {
   const parsed = url.parse(req.url, true);
   const { pathname, query } = parsed;
@@ -198,12 +324,14 @@ const server = http.createServer(async (req, res) => {
         return send(res, 400, { error: 'Email aur kam se kam 6 character ka password chahiye.' });
       }
       const users = await loadUsers();
+      if (!users) return send(res, 503, { error: 'Server abhi busy hai, thodi dair baad dobara try karein.' });
       const key = email.trim().toLowerCase();
       if (users[key]) return send(res, 400, { error: 'Ye email pehle se registered hai.' });
       const salt = crypto.randomBytes(16).toString('hex');
       const token = crypto.randomBytes(24).toString('hex');
       users[key] = { salt, passwordHash: hashPassword(password, salt), paid: false, token };
-      await saveUsers(users);
+      const saved = await saveUsers(users);
+      if (!saved) return send(res, 503, { error: 'Account save nahi ho saka, dobara try karein.' });
       return send(res, 200, { token, paid: false });
     } catch (e) {
       return send(res, 400, { error: 'Invalid request.' });
@@ -213,7 +341,8 @@ const server = http.createServer(async (req, res) => {
   if (pathname === '/api/login' && req.method === 'POST') {
     try {
       const { email, password } = await readBody(req);
-      const users = await loadUsers();
+      const users = await loadUsers(true);
+      if (!users) return send(res, 503, { error: 'Server abhi busy hai, thodi dair baad dobara try karein.' });
       const key = (email || '').trim().toLowerCase();
       const entry = users[key];
       if (!entry) return send(res, 400, { error: 'Account nahi mila.' });
@@ -252,103 +381,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   if (pathname === '/api/lookup') {
-    const tier = await tierForToken(query.token);
-    if (tier !== 'paid') {
-      return send(res, 403, { error: 'Carrier lookup sirf Premium users ke liye hai.' });
-    }
-    const raw = (query.value || '').trim();
-    let type = query.type || 'auto';
-    if (!raw) return send(res, 400, { error: 'Pehle kuch likhein.' });
-
-    if (type === 'auto') {
-      if (raw.includes('@')) type = 'email';
-      else {
-        const digits = raw.replace(/\D/g, '');
-        type = digits.length >= 10 ? 'phone' : 'idnumber';
-      }
-    }
-
-    async function queryFmcsa(clause) {
-      const lookupUrl = `https://data.transportation.gov/resource/az4n-8mr2.json?$where=${encodeURIComponent(clause)}&$limit=1`;
-      return new Promise((resolve, reject) => {
-        https.get(lookupUrl, r => {
-          let data = '';
-          r.on('data', c => (data += c));
-          r.on('end', () => {
-            try { resolve(JSON.parse(data)); } catch (e) { reject(e); }
-          });
-        }).on('error', reject);
-      });
-    }
-
-    try {
-      let rows = [];
-      if (type === 'email') {
-        rows = await queryFmcsa(`upper(email_address) = upper('${raw.replace(/'/g, "")}')`);
-      } else if (type === 'phone') {
-        const digits = raw.replace(/\D/g, '');
-        rows = await queryFmcsa(`phone like '%${digits}%'`);
-      } else if (type === 'mc') {
-        const num = raw.replace(/\D/g, '');
-        rows = await queryFmcsa(`docket1prefix='MC' AND docket1='${num}'`);
-      } else if (type === 'dot') {
-        const num = parseInt(raw.replace(/\D/g, ''), 10);
-        rows = await queryFmcsa(`dot_number=${num}`);
-      } else if (type === 'idnumber') {
-        const digits = raw.replace(/\D/g, '');
-        const num = parseInt(digits, 10);
-        rows = await queryFmcsa(`dot_number=${num}`);
-        if (!Array.isArray(rows) || rows.length === 0) {
-          rows = await queryFmcsa(`docket1prefix='MC' AND docket1='${digits}'`);
-        }
-      }
-      if (!Array.isArray(rows)) {
-        return send(res, 500, { error: 'FMCSA ne error diya: ' + (rows.message || 'unknown') });
-      }
-      if (rows.length === 0) {
-        return send(res, 404, { error: 'Koi carrier nahi mila.' });
-      }
-      const r = rows[0];
-      const cargoMap = {
-        genfreight: 'General Freight', household: 'Household Goods', metalsheet: 'Metal: Sheets/Coils/Rolls',
-        motoveh: 'Motor Vehicles', drivetow: 'Drive/Tow Away', logpole: 'Logs/Poles/Beams/Lumber',
-        bldgmat: 'Building Materials', mobilehome: 'Mobile Homes', machlrg: 'Machinery, Large Objects',
-        produce: 'Fresh Produce', liqgas: 'Liquids/Gases', intermodal: 'Intermodal Containers',
-        passengers: 'Passengers', oilfield: 'Oilfield Equipment', livestock: 'Livestock',
-        utility: 'US Mail', farmsupp: 'Farm Supplies', coalcoke: 'Coal/Coke', meat: 'Meat',
-        garbage: 'Garbage/Refuse', usmail: 'US Mail', chem: 'Chemicals', drybulk: 'Dry Bulk',
-        coldfood: 'Refrigerated Food', beverages: 'Beverages', paperprod: 'Paper Products',
-        construct: 'Construction', waterwell: 'Water Well'
-      };
-      const cargo = Object.keys(cargoMap)
-        .filter(k => (r['crgo_' + k] || '').toUpperCase() === 'Y')
-        .map(k => cargoMap[k]);
-      if ((r.crgo_cargoothr || '').toUpperCase() === 'Y' && r.crgo_cargoothr_desc) {
-        cargo.push(r.crgo_cargoothr_desc);
-      }
-      return send(res, 200, {
-        legal_name: r.legal_name || '',
-        dba_name: r.dba_name || '',
-        dot_number: r.dot_number || '',
-        mc_number: (r.docket1prefix || '') + (r.docket1 || ''),
-        status: (r.docket1_status_code || '').toUpperCase() === 'A' ? 'Active' : (r.docket1_status_code || 'Unknown'),
-        operation_class: r.classdef || '',
-        carrier_operation: r.carrier_operation || '',
-        business_org: r.business_org_desc || '—',
-        mcs150_date: r.mcs150_date || '',
-        add_date: r.add_date || '',
-        reported_mileage: r.mcs150_mileage ? `${r.mcs150_mileage} mi (${r.mcs150_mileage_year || ''})` : '',
-        cargo,
-        primary_officer: r.company_officer_1 || '',
-        phone: r.phone || '',
-        email: r.email_address || '',
-        physical_address: [r.phy_street, r.phy_city, r.phy_state, r.phy_zip].filter(Boolean).join(', '),
-        mailing_address: [r.carrier_mailing_street, r.carrier_mailing_city, r.carrier_mailing_state].filter(Boolean).join(', '),
-        power_units: r.power_units || ''
-      });
-    } catch (e) {
-      return send(res, 500, { error: 'FMCSA se data lene mein masla hua: ' + e.message });
-    }
+    return handleLookup(query, res);
   }
 
   return serveStatic(req, res, pathname);
