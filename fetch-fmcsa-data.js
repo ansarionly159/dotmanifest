@@ -153,7 +153,7 @@ async function run(today) {
       equipment_count: info.power_units || 0,
       registration_date: g.date,
       v: DATA_VERSION
-    });
+    }); 
   }
   console.log(`Saved ${mapped.length} carriers (${noCensus} skipped: no census match, ${inactive} skipped: not active now)`);
 
